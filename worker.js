@@ -104,6 +104,14 @@ export default {
   if(req.method==="OPTIONS")return new Response(null,{headers:cors});
   if(env.ASSETS&&(url.pathname==="/"||url.pathname==="/index.html"))return env.ASSETS.fetch(req);
   try{
+   if(url.pathname==="/telegram/setup"&&req.method==="GET"){
+    if(!env.SETUP_KEY||url.searchParams.get("key")!==env.SETUP_KEY)return reply({error:"UNAUTHORIZED"},401);
+    const done=await env.DB.prepare("SELECT value FROM app_settings WHERE key='telegram_setup_done'").first();
+    if(done)return reply({ok:true,alreadyConfigured:true});
+    const result=await setupBot(env);
+    await env.DB.prepare("INSERT OR REPLACE INTO app_settings(key,value) VALUES('telegram_setup_done',?)").bind(JSON.stringify(result)).run();
+    return reply({ok:true,configured:true,commands:result.playerCommands,adminCommands:result.adminCommands});
+   }
    if(url.pathname==="/health")return reply({ok:true,service:"museumx-api",stage:1,botConfigured:!!env.BOT_TOKEN});
    if(url.pathname==="/telegram/webhook"&&req.method==="POST")return webhook(req,env);
    if(url.pathname==="/api/auth/telegram"&&req.method==="GET"){
