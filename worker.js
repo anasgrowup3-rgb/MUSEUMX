@@ -73,7 +73,7 @@ async function webhook(req,env){
   }return reply({ok:true});
  }
  const m=update.message;if(!m?.text)return reply({ok:true});
- const chat=m.chat.id,id=String(m.from.id),[cmd,...args]=m.text.trim().split(/\s+/),arg=args.join(" "),admin=isAdmin(id,env);
+ const chat=m.chat.id,id=String(m.from.id),[rawCmd,...args]=m.text.trim().split(/\s+/),cmd=(rawCmd||"").split("@")[0],arg=args.join(" "),admin=isAdmin(id,env);
  if(cmd==="/start"){await send(env,chat,"Добро пожаловать в Музей друзей! Открой Mini App кнопкой меню бота.",{reply_markup:{inline_keyboard:[[{text:"Открыть музей",web_app:{url:env.MINI_APP_URL}}]]}})}
  else if(cmd==="/app"){await send(env,chat,"Нажми кнопку «Открыть музей» в меню бота.")}
  else if(cmd==="/help"){await send(env,chat,"Команды игрока: /start /app /museum /friends /visit /invite /tasks /stars /streak /leaderboard /report /privacy /delete_me /help\\nКоманды администратора доступны владельцу: /admin /menu /channels /channel_add /channel_edit /channel_toggle /channel_del /reports /users /cancel")}
