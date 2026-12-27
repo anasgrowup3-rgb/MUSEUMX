@@ -11,6 +11,11 @@ database_id = "33552e39-7dce-4d71-8014-7877fc63408d"
 binding = "MEDIA"
 bucket_name = "museumx-media"
 
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
 [vars]
 BOT_USERNAME = "museumx_bot"
 MINI_APP_URL = "https://museumx-api.anas-grow-up-3.workers.dev"
