@@ -1,0 +1,129 @@
+const cors = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET,POST,PUT,OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, X-Telegram-Init-Data",
+  "Cache-Control": "no-store"
+};
+const reply=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{...cors,"Content-Type":"application/json; charset=utf-8"}});
+const uid=()=>crypto.randomUUID();
+async function sign(keyBytes,message){
+ const key=await crypto.subtle.importKey("raw",keyBytes,{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+ return new Uint8Array(await crypto.subtle.sign("HMAC",key,new TextEncoder().encode(message)));
+}
+const hex=b=>[...b].map(x=>x.toString(16).padStart(2,"0")).join("");
+async function telegramUser(initData,token){
+ if(!initData||!token)return null;
+ const p=new URLSearchParams(initData),hash=p.get("hash"),auth=Number(p.get("auth_date"));
+ if(!hash||!Number.isFinite(auth)||Math.abs(Date.now()/1000-auth)>86400)return null;
+ p.delete("hash");
+ const check=[...p.entries()].sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>k+"="+v).join("\n");
+ const secret=await sign(new TextEncoder().encode("WebAppData"),token);
+ const actual=hex(await sign(secret,check));
+ if(actual.length!==hash.length)return null;
+ let diff=0;for(let i=0;i<actual.length;i++)diff|=actual.charCodeAt(i)^hash.charCodeAt(i);
+ if(diff)return null;
+ try{const u=JSON.parse(p.get("user")||"null");return u?.id?u:null}catch{return null}
+}
+async function auth(req,env){return telegramUser(req.headers.get("X-Telegram-Init-Data")||"",env.BOT_TOKEN)}
+async function telegram(env,method,payload){
+ if(!env.BOT_TOKEN)throw new Error("BOT_TOKEN_NOT_CONFIGURED");
+ const r=await fetch("https://api.telegram.org/bot"+env.BOT_TOKEN+"/"+method,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+ const d=await r.json();if(!d.ok)throw new Error(d.description||"TELEGRAM_API_ERROR");return d.result;
+}
+async function ensureMuseum(env,u){
+ const id=String(u.id);
+ await env.DB.prepare("INSERT INTO users(telegram_id,username,first_name,language_code) VALUES(?,?,?,?) ON CONFLICT(telegram_id) DO UPDATE SET username=excluded.username,first_name=excluded.first_name,language_code=excluded.language_code,updated_at=CURRENT_TIMESTAMP")
+ .bind(id,u.username||null,u.first_name||"",u.language_code||"ru").run();
+ let m=await env.DB.prepare("SELECT * FROM museums WHERE owner_id=?").bind(id).first();
+ if(!m){const mid=uid();await env.DB.prepare("INSERT INTO museums(id,owner_id) VALUES(?,?)").bind(mid,id).run();m=await env.DB.prepare("SELECT * FROM museums WHERE id=?").bind(mid).first()}
+ return m;
+}
+function isAdmin(id,env){return (env.ADMIN_IDS||"").split(",").map(s=>s.trim()).filter(Boolean).includes(String(id))}
+async function send(env,chat_id,text,extra={}){return telegram(env,"sendMessage",{chat_id,text,...extra})}
+async function webhook(req,env){
+ const update=await req.json();
+ if(update.my_chat_member){
+  const e=update.my_chat_member,actor=String(e.from?.id||""),status=e.new_chat_member?.status;
+  if(actor&&(status==="administrator"||status==="member")){
+   const p=await env.DB.prepare("SELECT channel_id FROM pending_channel_links WHERE owner_id=?").bind(actor).first();
+   if(p){await env.DB.prepare("UPDATE sponsor_channels SET chat_id=?,status='active',updated_at=CURRENT_TIMESTAMP WHERE id=? AND owner_id=?").bind(String(e.chat.id),p.channel_id,actor).run();await env.DB.prepare("DELETE FROM pending_channel_links WHERE owner_id=?").bind(actor).run();await send(env,actor,"Канал подключён. Ссылка сохранена; проверка подписки включена.")}
+  }return reply({ok:true});
+ }
+ const m=update.message;if(!m?.text)return reply({ok:true});
+ const chat=m.chat.id,id=String(m.from.id),[cmd,...args]=m.text.trim().split(/\s+/),arg=args.join(" "),admin=isAdmin(id,env);
+ if(cmd==="/start"){await send(env,chat,"Добро пожаловать в Музей друзей! Открой Mini App кнопкой меню бота.",{reply_markup:{inline_keyboard:[[{text:"Открыть музей",web_app:{url:env.MINI_APP_URL}}]]}})}
+ else if(cmd==="/app"){await send(env,chat,"Нажми кнопку «Открыть музей» в меню бота.")}
+ else if(cmd==="/help"){await send(env,chat,"Команды игрока: /start /app /museum /friends /tasks /stars /streak /leaderboard /help\nАдминистратор: /admin /channels /channel_add /channel_edit /channel_toggle /channel_del /reports /users /cancel")}
+ else if(cmd==="/admin"&&admin){await send(env,chat,"Панель Museum X\n/channels — каналы\n/channel_add ссылка | название\n/channel_edit ключ ссылка\n/channel_toggle ключ\n/channel_del ключ\n/reports — жалобы\n/users — пользователи")}
+ else if(cmd==="/channels"&&admin){const q=await env.DB.prepare("SELECT id,title,invite_url,status,enabled FROM sponsor_channels WHERE owner_id=? ORDER BY created_at DESC").bind(id).all();await send(env,chat,(q.results||[]).map((c,i)=>(i+1)+". "+c.title+" ["+c.status+"] "+(c.enabled?"ON":"OFF")+"\n"+c.invite_url+"\nKey: "+c.id).join("\n\n")||"Каналов нет. Добавь: /channel_add https://t.me/+... | Название")}
+ else if(cmd==="/channel_add"&&admin){const [url,title]=arg.split("|").map(s=>s?.trim());if(!/^https:\/\/(t\.me|telegram\.me)\//i.test(url||""))await send(env,chat,"Формат: /channel_add https://t.me/+invite | Название");else{const key=uid();await env.DB.prepare("INSERT INTO sponsor_channels(id,owner_id,title,invite_url,status) VALUES(?,?,?,?,'pending')").bind(key,id,title||"Канал подписки",url).run();await env.DB.prepare("INSERT OR REPLACE INTO pending_channel_links(owner_id,channel_id) VALUES(?,?)").bind(id,key).run();await send(env,chat,"Ссылка сохранена. Добавь @museumx_bot администратором канала (с правом просмотра участников). После этого канал подключится автоматически.")}}
+ else if(cmd==="/channel_edit"&&admin){const [key,url]=arg.split(/\s+/);if(!key||!/^https:\/\/(t\.me|telegram\.me)\//i.test(url||""))await send(env,chat,"Формат: /channel_edit КЛЮЧ https://t.me/+новая");else{await env.DB.prepare("UPDATE sponsor_channels SET invite_url=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND owner_id=?").bind(url,key,id).run();await send(env,chat,"Ссылка обновлена.")}}
+ else if(cmd==="/channel_toggle"&&admin){const c=await env.DB.prepare("SELECT enabled FROM sponsor_channels WHERE id=? AND owner_id=?").bind(arg,id).first();if(!c)await send(env,chat,"Ключ не найден. См. /channels");else{const n=c.enabled?0:1;await env.DB.prepare("UPDATE sponsor_channels SET enabled=?,status=CASE WHEN ?=1 THEN 'active' ELSE 'disabled' END WHERE id=? AND owner_id=?").bind(n,n,arg,id).run();await send(env,chat,n?"Канал включён.":"Канал выключен.")}}
+ else if(cmd==="/channel_del"&&admin){await env.DB.prepare("DELETE FROM sponsor_channels WHERE id=? AND owner_id=?").bind(arg,id).run();await send(env,chat,"Канал удалён из обязательных подписок.")}
+ else if(cmd==="/users"&&admin){const q=await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first();await send(env,chat,"Зарегистрировано пользователей: "+(q?.n||0))}
+ else if(cmd==="/reports"&&admin){const q=await env.DB.prepare("SELECT id,target_type,target_id,reason FROM reports WHERE status='open' ORDER BY created_at DESC LIMIT 15").all();await send(env,chat,(q.results||[]).map(x=>x.id+" · "+x.target_type+" "+x.target_id+" · "+x.reason).join("\n")||"Открытых жалоб нет.")}
+ else if(cmd==="/museum"){await send(env,chat,"Твой музей открывается в Mini App: нажми кнопку меню бота.")}
+ else if(["/friends","/tasks","/stars","/streak","/leaderboard"].includes(cmd)){await send(env,chat,"Эта игровая функция будет включена на следующем этапе.")}
+ else if(cmd==="/cancel"){await send(env,chat,"Нет активной операции.")}
+ else{await send(env,chat,"Неизвестная команда. Напиши /help.")}
+ return reply({ok:true});
+}
+export default {
+ async fetch(req,env){
+  const url=new URL(req.url);
+  if(req.method==="OPTIONS")return new Response(null,{headers:cors});
+  try{
+   if(url.pathname==="/health")return reply({ok:true,service:"museumx-api",stage:1,botConfigured:!!env.BOT_TOKEN});
+   if(url.pathname==="/telegram/webhook"&&req.method==="POST")return webhook(req,env);
+   if(url.pathname==="/api/auth/telegram"&&req.method==="GET"){
+    const u=await auth(req,env);if(!u)return reply({error:"INVALID_TELEGRAM_INIT_DATA"},401);
+    const museum=await ensureMuseum(env,u);return reply({user:{id:u.id,username:u.username||null,first_name:u.first_name||""},museum});
+   }
+   if(url.pathname==="/api/museum"&&(req.method==="GET"||req.method==="PUT")){
+    const u=await auth(req,env);if(!u)return reply({error:"INVALID_TELEGRAM_INIT_DATA"},401);
+    const m=await ensureMuseum(env,u);
+    if(req.method==="GET")return reply({museum:m});
+    const b=await req.json(),name=String(b.name||m.name).slice(0,80),visibility=b.visibility==="public"?"public":"private",data=JSON.stringify(b.data&&typeof b.data==="object"?b.data:{});
+    await env.DB.prepare("UPDATE museums SET name=?,visibility=?,data_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND owner_id=?").bind(name,visibility,data,m.id,String(u.id)).run();
+    return reply({ok:true});
+   }
+   if(url.pathname==="/api/channels"&&req.method==="GET"){
+    const q=await env.DB.prepare("SELECT id,title,invite_url FROM sponsor_channels WHERE enabled=1 AND required=1 AND status='active' ORDER BY created_at").all();return reply({channels:q.results||[]});
+   }
+   if(url.pathname==="/api/channels/check"&&req.method==="POST"){
+    const u=await auth(req,env);if(!u)return reply({error:"INVALID_TELEGRAM_INIT_DATA"},401);
+    const q=await env.DB.prepare("SELECT id,title,invite_url,chat_id FROM sponsor_channels WHERE enabled=1 AND required=1 AND status='active'").all(),missing=[];
+    for(const c of q.results||[]){if(!c.chat_id){missing.push({id:c.id,title:c.title,url:c.invite_url});continue}try{const x=await telegram(env,"getChatMember",{chat_id:c.chat_id,user_id:u.id});if(!["member","administrator","creator"].includes(x.status))missing.push({id:c.id,title:c.title,url:c.invite_url})}catch{missing.push({id:c.id,title:c.title,url:c.invite_url})}}
+    return reply({ok:missing.length===0,missing});
+   }
+   if(url.pathname==="/api/media"&&req.method==="POST"){
+    const u=await auth(req,env);if(!u)return reply({error:"INVALID_TELEGRAM_INIT_DATA"},401);
+    const f=await req.formData(),file=f.get("file"),museumId=String(f.get("museumId")||"");
+    if(!(file instanceof File)||!museumId)return reply({error:"FILE_AND_MUSEUM_REQUIRED"},400);
+    if(!["image/jpeg","image/png","image/webp","video/mp4","video/webm"].includes(file.type))return reply({error:"UNSUPPORTED_MEDIA_TYPE"},415);
+    if(file.size>10*1024*1024)return reply({error:"FILE_TOO_LARGE_MAX_10MB"},413);
+    const m=await env.DB.prepare("SELECT id FROM museums WHERE id=? AND owner_id=?").bind(museumId,String(u.id)).first();if(!m)return reply({error:"MUSEUM_NOT_FOUND"},404);
+    const id=uid(),ext=file.type.split("/")[1].replace("jpeg","jpg"),key=String(u.id)+"/"+id+"."+ext;
+    await env.MEDIA.put(key,await file.arrayBuffer(),{httpMetadata:{contentType:file.type}});
+    await env.DB.prepare("INSERT INTO media(id,owner_id,museum_id,object_key,media_type,moderation_status,metadata_json) VALUES(?,?,?,?,?,'pending',?)").bind(id,String(u.id),museumId,key,file.type.startsWith("video/")?"video":"image",JSON.stringify({size:file.size,mime:file.type})).run();
+    return reply({ok:true,mediaId:id,moderationStatus:"pending"},201);
+   }
+   if(url.pathname.startsWith("/api/media/")&&req.method==="GET"){
+    const id=url.pathname.split("/").pop(),row=await env.DB.prepare("SELECT * FROM media WHERE id=?").bind(id).first();if(!row)return reply({error:"MEDIA_NOT_FOUND"},404);
+    if(row.moderation_status!=="approved"){const u=await auth(req,env);if(!u||String(u.id)!==row.owner_id)return reply({error:"MEDIA_NOT_AVAILABLE"},404)}
+    const obj=await env.MEDIA.get(row.object_key);if(!obj)return reply({error:"MEDIA_NOT_FOUND"},404);const h=new Headers(cors);obj.writeHttpMetadata(h);h.set("Cache-Control","private, no-store");return new Response(obj.body,{headers:h});
+   }
+   if(url.pathname==="/api/reports"&&req.method==="POST"){
+    const u=await auth(req,env);if(!u)return reply({error:"INVALID_TELEGRAM_INIT_DATA"},401);
+    const b=await req.json(),type=String(b.targetType||""),target=String(b.targetId||""),reason=String(b.reason||"other").slice(0,200);
+    if(!["media","museum"].includes(type)||!target)return reply({error:"INVALID_REPORT"},400);
+    const id=uid();await env.DB.prepare("INSERT INTO reports(id,reporter_id,target_type,target_id,reason) VALUES(?,?,?,?,?)").bind(id,String(u.id),type,target,reason).run();
+    if(type==="media")await env.DB.prepare("UPDATE media SET moderation_status='hidden' WHERE id=?").bind(target).run();
+    if(type==="museum")await env.DB.prepare("UPDATE museums SET visibility='private' WHERE id=?").bind(target).run();
+    return reply({ok:true,reportId:id});
+   }
+   if(env.ASSETS){return env.ASSETS.fetch(req)}
+   return reply({error:"NOT_FOUND"},404);
+  }catch(e){return reply({error:"INTERNAL_ERROR",detail:env.ENVIRONMENT==="development"?String(e):undefined},500)}
+ }
+};
