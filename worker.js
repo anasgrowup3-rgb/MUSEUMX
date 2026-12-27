@@ -72,6 +72,7 @@ export default {
  async fetch(req,env){
   const url=new URL(req.url);
   if(req.method==="OPTIONS")return new Response(null,{headers:cors});
+  if(env.ASSETS&&(url.pathname==="/"||url.pathname==="/index.html"))return env.ASSETS.fetch(req);
   try{
    if(url.pathname==="/health")return reply({ok:true,service:"museumx-api",stage:1,botConfigured:!!env.BOT_TOKEN});
    if(url.pathname==="/telegram/webhook"&&req.method==="POST")return webhook(req,env);
