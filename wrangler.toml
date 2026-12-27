@@ -2,6 +2,9 @@ name = "museumx-api"
 main = "worker.js"
 compatibility_date = "2026-12-27"
 
+[triggers]
+crons = ["* * * * *"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "museumx-db"
@@ -11,11 +14,7 @@ database_id = "33552e39-7dce-4d71-8014-7877fc63408d"
 binding = "MEDIA"
 bucket_name = "museumx-media"
 
-[assets]
-directory = "./public"
-binding = "ASSETS"
-run_worker_first = true
-
 [vars]
+ADMIN_IDS = "8335750192"
 BOT_USERNAME = "museumx_bot"
 MINI_APP_URL = "https://museumx-api.anas-grow-up-3.workers.dev"
