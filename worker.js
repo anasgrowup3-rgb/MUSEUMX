@@ -95,9 +95,17 @@ export default {
  async scheduled(event,env,ctx){
   try{
    await env.DB.exec("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+   await env.DB.prepare("INSERT OR REPLACE INTO app_settings(key,value) VALUES('telegram_setup_last_attempt',?)").bind(new Date().toISOString()).run();
    const done=await env.DB.prepare("SELECT value FROM app_settings WHERE key='telegram_setup_done'").first();
-   if(!done){const result=await setupBot(env);await env.DB.prepare("INSERT OR REPLACE INTO app_settings(key,value) VALUES('telegram_setup_done',?)").bind(JSON.stringify(result)).run();}
-  }catch(e){console.error("Telegram setup failed",String(e))}
+   if(!done){
+    const result=await setupBot(env);
+    await env.DB.prepare("INSERT OR REPLACE INTO app_settings(key,value) VALUES('telegram_setup_done',?)").bind(JSON.stringify(result)).run();
+    await env.DB.prepare("DELETE FROM app_settings WHERE key='telegram_setup_error'").run();
+   }
+  }catch(e){
+   console.error("Telegram setup failed",String(e));
+   try{await env.DB.prepare("INSERT OR REPLACE INTO app_settings(key,value) VALUES('telegram_setup_error',?)").bind(String(e).slice(0,500)).run()}catch{}
+  }
  },
  async fetch(req,env){
   const url=new URL(req.url);
