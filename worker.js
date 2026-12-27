@@ -40,8 +40,31 @@ async function ensureMuseum(env,u){
 }
 function isAdmin(id,env){return (env.ADMIN_IDS||"").split(",").map(s=>s.trim()).filter(Boolean).includes(String(id))}
 async function send(env,chat_id,text,extra={}){return telegram(env,"sendMessage",{chat_id,text,...extra})}
+const PLAYER_COMMANDS=[
+{command:"start",description:"Запустить музей"},{command:"app",description:"Открыть Mini App"},{command:"museum",description:"Мой музей"},{command:"friends",description:"Друзья и приглашения"},{command:"visit",description:"Посетить музей друга"},{command:"invite",description:"Моя ссылка-приглашение"},{command:"tasks",description:"Ежедневные задания"},{command:"stars",description:"Найти спрятанные звёзды"},{command:"streak",description:"Серия ежедневных входов"},{command:"leaderboard",description:"Рейтинг публичных музеев"},{command:"report",description:"Пожаловаться на контент"},{command:"privacy",description:"Правила и безопасность"},{command:"delete_me",description:"Удалить мои данные"},{command:"help",description:"Помощь и все команды"}];
+const ADMIN_COMMANDS=[
+{command:"admin",description:"Панель администратора"},{command:"menu",description:"Меню администратора"},{command:"channels",description:"Список каналов подписки"},{command:"channel_add",description:"Добавить канал по ссылке"},{command:"channel_edit",description:"Изменить ссылку канала"},{command:"channel_toggle",description:"Включить или выключить канал"},{command:"channel_del",description:"Удалить канал подписки"},{command:"reports",description:"Жалобы на проверку"},{command:"users",description:"Сводка пользователей"},{command:"cancel",description:"Отменить операцию"}];
+async function setupBot(env){
+ const webhookUrl=new URL("/telegram/webhook",env.MINI_APP_URL).toString();
+ await telegram(env,"setWebhook",{url:webhookUrl,allowed_updates:["message","my_chat_member","callback_query"],drop_pending_updates:false});
+ await telegram(env,"setMyCommands",{commands:PLAYER_COMMANDS});
+ const admins=(env.ADMIN_IDS||"").split(",").map(x=>x.trim()).filter(Boolean);
+ for(const adminId of admins)await telegram(env,"setMyCommands",{commands:ADMIN_COMMANDS,scope:{type:"chat",chat_id:Number(adminId)}});
+ await telegram(env,"setChatMenuButton",{menu_button:{type:"web_app",text:"Музей",web_app:{url:env.MINI_APP_URL}}});
+ return {webhookUrl,playerCommands:PLAYER_COMMANDS.length,adminCommands:ADMIN_COMMANDS.length};
+}
 async function webhook(req,env){
  const update=await req.json();
+ if(update.callback_query){
+  const q=update.callback_query,actor=String(q.from?.id||""),chat=q.message?.chat?.id;
+  if(!isAdmin(actor,env)){await telegram(env,"answerCallbackQuery",{callback_query_id:q.id,text:"Нет доступа"});return reply({ok:true})}
+  const key=q.data||"";
+  if(key==="admin_channels"){const rows=await env.DB.prepare("SELECT id,title,invite_url,status,enabled FROM sponsor_channels WHERE owner_id=? ORDER BY created_at DESC").bind(actor).all();const out=(rows.results||[]).map(c=>c.title+" ["+c.status+"] "+(c.enabled?"ON":"OFF")+"\\n"+c.invite_url+"\\nКлюч: "+c.id).join("\\n\\n")||"Каналов пока нет.";await telegram(env,"sendMessage",{chat_id:chat,text:out+"\\n\\nДобавить: /channel_add ссылка | название"})}
+  else if(key==="admin_reports"){const rows=await env.DB.prepare("SELECT id,target_type,target_id,reason FROM reports WHERE status='open' ORDER BY created_at DESC LIMIT 15").all();await telegram(env,"sendMessage",{chat_id:chat,text:(rows.results||[]).map(x=>x.id+" · "+x.target_type+" "+x.target_id+" · "+x.reason).join("\\n")||"Открытых жалоб нет."})}
+  else if(key==="admin_users"){const rows=await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first();await telegram(env,"sendMessage",{chat_id:chat,text:"Зарегистрировано пользователей: "+(rows?.n||0)})}
+  else if(key==="admin_help"){await telegram(env,"sendMessage",{chat_id:chat,text:"Управление спонсорами по ссылкам:\\n/channel_add https://t.me/+... | Название\\n/channel_edit КЛЮЧ https://t.me/+...\\n/channel_toggle КЛЮЧ\\n/channel_del КЛЮЧ\\n\\nДобавь бота администратором в канал с правом просмотра участников."})}
+  await telegram(env,"answerCallbackQuery",{callback_query_id:q.id});return reply({ok:true});
+ }
  if(update.my_chat_member){
   const e=update.my_chat_member,actor=String(e.from?.id||""),status=e.new_chat_member?.status;
   if(actor&&(status==="administrator"||status==="member")){
@@ -53,8 +76,8 @@ async function webhook(req,env){
  const chat=m.chat.id,id=String(m.from.id),[cmd,...args]=m.text.trim().split(/\s+/),arg=args.join(" "),admin=isAdmin(id,env);
  if(cmd==="/start"){await send(env,chat,"Добро пожаловать в Музей друзей! Открой Mini App кнопкой меню бота.",{reply_markup:{inline_keyboard:[[{text:"Открыть музей",web_app:{url:env.MINI_APP_URL}}]]}})}
  else if(cmd==="/app"){await send(env,chat,"Нажми кнопку «Открыть музей» в меню бота.")}
- else if(cmd==="/help"){await send(env,chat,"Команды игрока: /start /app /museum /friends /tasks /stars /streak /leaderboard /help\nАдминистратор: /admin /channels /channel_add /channel_edit /channel_toggle /channel_del /reports /users /cancel")}
- else if(cmd==="/admin"&&admin){await send(env,chat,"Панель Museum X\n/channels — каналы\n/channel_add ссылка | название\n/channel_edit ключ ссылка\n/channel_toggle ключ\n/channel_del ключ\n/reports — жалобы\n/users — пользователи")}
+ else if(cmd==="/help"){await send(env,chat,"Команды игрока: /start /app /museum /friends /visit /invite /tasks /stars /streak /leaderboard /report /privacy /delete_me /help\\nКоманды администратора доступны владельцу: /admin /menu /channels /channel_add /channel_edit /channel_toggle /channel_del /reports /users /cancel")}
+ else if((cmd==="/admin"||cmd==="/menu")&&admin){await send(env,chat,"Панель администратора Museum X\\nВыбери раздел:",{reply_markup:{inline_keyboard:[[{text:"Каналы подписки",callback_data:"admin_channels"},{text:"Жалобы",callback_data:"admin_reports"}],[{text:"Пользователи",callback_data:"admin_users"},{text:"Инструкция",callback_data:"admin_help"}]]}})}
  else if(cmd==="/channels"&&admin){const q=await env.DB.prepare("SELECT id,title,invite_url,status,enabled FROM sponsor_channels WHERE owner_id=? ORDER BY created_at DESC").bind(id).all();await send(env,chat,(q.results||[]).map((c,i)=>(i+1)+". "+c.title+" ["+c.status+"] "+(c.enabled?"ON":"OFF")+"\n"+c.invite_url+"\nKey: "+c.id).join("\n\n")||"Каналов нет. Добавь: /channel_add https://t.me/+... | Название")}
  else if(cmd==="/channel_add"&&admin){const [url,title]=arg.split("|").map(s=>s?.trim());if(!/^https:\/\/(t\.me|telegram\.me)\//i.test(url||""))await send(env,chat,"Формат: /channel_add https://t.me/+invite | Название");else{const key=uid();await env.DB.prepare("INSERT INTO sponsor_channels(id,owner_id,title,invite_url,status) VALUES(?,?,?,?,'pending')").bind(key,id,title||"Канал подписки",url).run();await env.DB.prepare("INSERT OR REPLACE INTO pending_channel_links(owner_id,channel_id) VALUES(?,?)").bind(id,key).run();await send(env,chat,"Ссылка сохранена. Добавь @museumx_bot администратором канала (с правом просмотра участников). После этого канал подключится автоматически.")}}
  else if(cmd==="/channel_edit"&&admin){const [key,url]=arg.split(/\s+/);if(!key||!/^https:\/\/(t\.me|telegram\.me)\//i.test(url||""))await send(env,chat,"Формат: /channel_edit КЛЮЧ https://t.me/+новая");else{await env.DB.prepare("UPDATE sponsor_channels SET invite_url=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND owner_id=?").bind(url,key,id).run();await send(env,chat,"Ссылка обновлена.")}}
@@ -69,6 +92,13 @@ async function webhook(req,env){
  return reply({ok:true});
 }
 export default {
+ async scheduled(event,env,ctx){
+  try{
+   await env.DB.exec("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+   const done=await env.DB.prepare("SELECT value FROM app_settings WHERE key='telegram_setup_done'").first();
+   if(!done){const result=await setupBot(env);await env.DB.prepare("INSERT OR REPLACE INTO app_settings(key,value) VALUES('telegram_setup_done',?)").bind(JSON.stringify(result)).run();}
+  }catch(e){console.error("Telegram setup failed",String(e))}
+ },
  async fetch(req,env){
   const url=new URL(req.url);
   if(req.method==="OPTIONS")return new Response(null,{headers:cors});
