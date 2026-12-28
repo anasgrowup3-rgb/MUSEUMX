@@ -176,3 +176,4 @@ export default {
   }catch(e){return reply({error:"INTERNAL_ERROR",detail:env.ENVIRONMENT==="development"?String(e):undefined},500)}
  }
 };
+// Trigger deployment after switching the repository to public; no runtime behavior changed.
